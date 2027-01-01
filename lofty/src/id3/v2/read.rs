@@ -163,12 +163,47 @@ where
 	Ok(tag)
 }
 
+/// How deep chapter (`CHAP`) and table of contents (`CTOC`) frames may nest inside each other.
+///
+/// Each level reads its children through [`read_all_frames_into_list`], so a crafted tag nesting them
+/// without end would otherwise recurse until the stack overflows.
+const MAX_NESTING_DEPTH: u8 = 8;
+
+std::thread_local! {
+	static NESTING_DEPTH: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+}
+
+/// One level of frame nesting, given back when dropped, so an early return through `?` unwinds it too.
+struct NestingLevel;
+
+impl NestingLevel {
+	fn enter() -> Result<Self, FrameParseError> {
+		NESTING_DEPTH.with(|depth| {
+			if depth.get() > MAX_NESTING_DEPTH {
+				return Err(FrameParseError::message(
+					None,
+					format!("frames nested deeper than {MAX_NESTING_DEPTH} levels"),
+				));
+			}
+			depth.set(depth.get() + 1);
+			Ok(Self)
+		})
+	}
+}
+
+impl Drop for NestingLevel {
+	fn drop(&mut self) {
+		NESTING_DEPTH.with(|depth| depth.set(depth.get() - 1));
+	}
+}
+
 pub(super) fn read_all_frames_into_list(
 	reader: &mut dyn Read,
 	version: Id3v2Version,
 	flags: Id3v2TagFlags,
 	parse_options: ParseOptions,
 ) -> Result<FrameList<'static>, FrameParseError> {
+	let _level = NestingLevel::enter()?;
 	let mut list = FrameList::default();
 
 	loop {
@@ -260,5 +295,66 @@ mod tests {
 		);
 		assert_eq!(id3v2.track(), Some(1));
 		assert_eq!(id3v2.genre().as_deref(), Some("Classical"));
+	}
+}
+
+#[cfg(test)]
+mod nesting_tests {
+	use super::read_all_frames_into_list;
+	use crate::config::ParseOptions;
+	use crate::id3::v2::{Id3v2TagFlags, Id3v2Version};
+
+	/// A `CHAP` frame (ID3v2.4, synchsafe size) wrapping `inner` as its only child.
+	fn chap(inner: &[u8]) -> Vec<u8> {
+		let mut body = b"c\0".to_vec();
+		body.extend_from_slice(&[0; 16]);
+		body.extend_from_slice(inner);
+		let size = u32::try_from(body.len()).unwrap();
+		let mut frame = b"CHAP".to_vec();
+		for shift in [21, 14, 7, 0] {
+			frame.push(((size >> shift) & 0x7F) as u8);
+		}
+		frame.extend_from_slice(&[0, 0]);
+		frame.extend_from_slice(&body);
+		frame
+	}
+
+	#[test]
+	fn chapters_nested_without_end_are_refused_not_overflowing_the_stack() {
+		let mut tag = Vec::new();
+		for _ in 0..5000 {
+			tag = chap(&tag);
+		}
+		// The default stack of a spawned thread; without the nesting limit 5000 levels overflow it.
+		let result = std::thread::Builder::new()
+			.stack_size(2 * 1024 * 1024)
+			.spawn(move || {
+				read_all_frames_into_list(
+					&mut &tag[..],
+					Id3v2Version::V4,
+					Id3v2TagFlags::default(),
+					ParseOptions::new(),
+				)
+				.is_err()
+			})
+			.unwrap()
+			.join();
+		assert_eq!(result.ok(), Some(true));
+	}
+
+	#[test]
+	fn chapters_nested_a_few_levels_still_read() {
+		let mut tag = Vec::new();
+		for _ in 0..3 {
+			tag = chap(&tag);
+		}
+		let frames = read_all_frames_into_list(
+			&mut &tag[..],
+			Id3v2Version::V4,
+			Id3v2TagFlags::default(),
+			ParseOptions::new(),
+		)
+		.unwrap();
+		assert_eq!(frames.len(), 1);
 	}
 }
